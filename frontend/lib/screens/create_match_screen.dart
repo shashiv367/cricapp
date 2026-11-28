@@ -9,22 +9,34 @@ class CreateMatchScreen extends StatefulWidget {
   State<CreateMatchScreen> createState() => _CreateMatchScreenState();
 }
 
+class _TeamScore {
+  int runs = 0;
+  int wickets = 0;
+  int balls = 0;
+
+  double get oversAsDecimal {
+    final completedOvers = balls ~/ 6;
+    final remainingBalls = balls % 6;
+    return double.parse('$completedOvers.$remainingBalls');
+  }
+
+  String get formattedOvers => '${balls ~/ 6}.${balls % 6}';
+}
+
 class _CreateMatchScreenState extends State<CreateMatchScreen> {
   final _formKey = GlobalKey<FormState>();
   final _teamAController = TextEditingController();
   final _teamBController = TextEditingController();
   final _matchService = MatchService();
 
-  int scoreA = 0;
-  int scoreB = 0;
-  int wicketsA = 0;
-  int wicketsB = 0;
-  double oversA = 0.0;
-  double oversB = 0.0;
-  String? matchId;
-  String? teamAName;
-  String? teamBName;
-  bool saving = false;
+  final _teamA = _TeamScore();
+  final _teamB = _TeamScore();
+
+  String? _matchId;
+  String? _teamAName;
+  String? _teamBName;
+  bool _saving = false;
+  bool _syncingScore = false;
 
   @override
   void dispose() {
@@ -33,55 +45,87 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
     super.dispose();
   }
 
-  void _incrementScore(bool isA, int runs) {
+  _TeamScore _teamFor(bool isA) => isA ? _teamA : _teamB;
+
+  void _addRuns(bool isA, int runs) {
     setState(() {
-      if (isA) {
-        scoreA += runs;
-      } else {
-        scoreB += runs;
-      }
+      final team = _teamFor(isA);
+      team.runs += runs;
+      team.balls += 1;
     });
     _pushScore();
   }
 
-  void _incrementWicket(bool isA) {
+  void _addWicket(bool isA) {
     setState(() {
-      if (isA) {
-        wicketsA = (wicketsA + 1).clamp(0, 10);
-      } else {
-        wicketsB = (wicketsB + 1).clamp(0, 10);
-      }
+      final team = _teamFor(isA);
+      team.wickets = (team.wickets + 1).clamp(0, 10);
+      team.balls += 1;
     });
     _pushScore();
   }
 
-  void _incrementOver(bool isA) {
+  void _addBall(bool isA) {
     setState(() {
-      if (isA) {
-        oversA += 0.1;
-        if ((oversA * 10 % 10).round() > 5) oversA = (oversA.truncateToDouble() + 1);
-      } else {
-        oversB += 0.1;
-        if ((oversB * 10 % 10).round() > 5) oversB = (oversB.truncateToDouble() + 1);
-      }
+      _teamFor(isA).balls += 1;
     });
     _pushScore();
   }
 
   Future<void> _pushScore() async {
-    if (matchId == null) return;
+    final id = _matchId;
+    if (id == null || _syncingScore) return;
+    _syncingScore = true;
     try {
       await _matchService.updateScore(
-        matchId: matchId!,
-        teamAScore: scoreA,
-        teamAWkts: wicketsA,
-        teamAOvers: oversA,
-        teamBScore: scoreB,
-        teamBWkts: wicketsB,
-        teamBOvers: oversB,
+        matchId: id,
+        teamAScore: _teamA.runs,
+        teamAWkts: _teamA.wickets,
+        teamAOvers: _teamA.oversAsDecimal,
+        teamBScore: _teamB.runs,
+        teamBWkts: _teamB.wickets,
+        teamBOvers: _teamB.oversAsDecimal,
       );
-    } catch (_) {
-      // ignore for now
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Score sync failed: $e')),
+        );
+      }
+    } finally {
+      _syncingScore = false;
+    }
+  }
+
+  Future<void> _saveMatch() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    final nameA = _teamAController.text.trim();
+    final nameB = _teamBController.text.trim();
+
+    setState(() => _saving = true);
+    try {
+      final id = await _matchService.createMatch(
+        teamAName: nameA,
+        teamBName: nameB,
+        venue: null,
+        overs: 20,
+      );
+      if (!mounted) return;
+      setState(() {
+        _matchId = id;
+        _teamAName = nameA;
+        _teamBName = nameB;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Match saved to Supabase.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to save match: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -109,12 +153,12 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
               key: _formKey,
               child: Column(
                 children: [
-                  _input(
+                  _teamInput(
                     controller: _teamAController,
                     label: 'Team A name',
                     icon: Icons.flag,
                   ),
-                  _input(
+                  _teamInput(
                     controller: _teamBController,
                     label: 'Team B name',
                     icon: Icons.outlined_flag,
@@ -124,23 +168,19 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
             ),
             const SizedBox(height: 16),
             _scoreCard(
-              title: 'Team A',
-              score: scoreA,
-              wickets: wicketsA,
-              overs: oversA,
-              onAddRun: (r) => _incrementScore(true, r),
-              onAddWicket: () => _incrementWicket(true),
-              onAddOver: () => _incrementOver(true),
+              title: _teamAName ?? 'Team A',
+              team: _teamA,
+              onAddRun: (r) => _addRuns(true, r),
+              onAddWicket: () => _addWicket(true),
+              onAddBall: () => _addBall(true),
             ),
             const SizedBox(height: 12),
             _scoreCard(
-              title: 'Team B',
-              score: scoreB,
-              wickets: wicketsB,
-              overs: oversB,
-              onAddRun: (r) => _incrementScore(false, r),
-              onAddWicket: () => _incrementWicket(false),
-              onAddOver: () => _incrementOver(false),
+              title: _teamBName ?? 'Team B',
+              team: _teamB,
+              onAddRun: (r) => _addRuns(false, r),
+              onAddWicket: () => _addWicket(false),
+              onAddBall: () => _addBall(false),
             ),
             const SizedBox(height: 16),
             SizedBox(
@@ -154,28 +194,34 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                 ),
-                onPressed: saving ? null : _saveMatch,
-                child: saving
+                onPressed: _saving ? null : _saveMatch,
+                child: _saving
                     ? const SizedBox(
                         height: 18,
                         width: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
                       )
                     : const Text('Save match'),
               ),
             ),
             const SizedBox(height: 12),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.backgroundCardAlt,
-                foregroundColor: AppColors.textPrimary,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.backgroundCardAlt,
+                  foregroundColor: AppColors.textPrimary,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
                 ),
+                onPressed: _matchId == null ? null : _openPlayerStatsSheet,
+                child: const Text('Add player stats'),
               ),
-              onPressed: matchId == null ? null : _openPlayerStatsSheet,
-              child: const Text('Add player stats'),
             ),
           ],
         ),
@@ -183,47 +229,20 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
     );
   }
 
-  Future<void> _saveMatch() async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
-    setState(() => saving = true);
-    try {
-      final id = await _matchService.createMatch(
-        teamAName: _teamAController.text.trim(),
-        teamBName: _teamBController.text.trim(),
-        venue: null,
-        overs: 20,
-      );
-      setState(() {
-        matchId = id;
-        teamAName = _teamAController.text.trim();
-        teamBName = _teamBController.text.trim();
-      });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Match saved to Supabase.')),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to save match: $e')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => saving = false);
-    }
-  }
-
   void _openPlayerStatsSheet() {
-    if (matchId == null) return;
-    final _playerName = TextEditingController();
-    final _runs = TextEditingController();
-    final _balls = TextEditingController();
-    final _fours = TextEditingController();
-    final _sixes = TextEditingController();
-    final _wickets = TextEditingController();
-    final _overs = TextEditingController();
-    String team = 'A';
+    final id = _matchId;
+    if (id == null) return;
+
+    final playerNameCtrl = TextEditingController();
+    final runsCtrl = TextEditingController();
+    final ballsCtrl = TextEditingController();
+    final foursCtrl = TextEditingController();
+    final sixesCtrl = TextEditingController();
+    final wicketsCtrl = TextEditingController();
+    final oversCtrl = TextEditingController();
+    var selectedTeam = 'A';
+    var submitting = false;
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -232,16 +251,56 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (ctx) {
-        return Padding(
-          padding: EdgeInsets.only(
-            left: 16,
-            right: 16,
-            bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
-            top: 16,
-          ),
-          child: StatefulBuilder(
-            builder: (ctx, setModalState) {
-              return SingleChildScrollView(
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            Future<void> submit() async {
+              final name = playerNameCtrl.text.trim();
+              if (name.isEmpty) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(content: Text('Player name is required')),
+                );
+                return;
+              }
+              setModalState(() => submitting = true);
+              try {
+                await _matchService.addPlayerStat(
+                  matchId: id,
+                  teamId: selectedTeam == 'A'
+                      ? (_teamAName ?? '')
+                      : (_teamBName ?? ''),
+                  playerName: name,
+                  runs: int.tryParse(runsCtrl.text.trim()) ?? 0,
+                  balls: int.tryParse(ballsCtrl.text.trim()) ?? 0,
+                  fours: int.tryParse(foursCtrl.text.trim()) ?? 0,
+                  sixes: int.tryParse(sixesCtrl.text.trim()) ?? 0,
+                  wickets: int.tryParse(wicketsCtrl.text.trim()) ?? 0,
+                  overs: double.tryParse(oversCtrl.text.trim()) ?? 0.0,
+                );
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Player stats saved')),
+                  );
+                }
+              } catch (e) {
+                if (ctx.mounted) {
+                  setModalState(() => submitting = false);
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(content: Text('Failed: $e')),
+                  );
+                }
+              }
+            }
+
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 16,
+                right: 16,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+                top: 16,
+              ),
+              child: SingleChildScrollView(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -257,26 +316,54 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
                     Row(
                       children: [
                         ChoiceChip(
-                          label: const Text('Team A'),
-                          selected: team == 'A',
-                          onSelected: (v) => setModalState(() => team = 'A'),
+                          label: Text(_teamAName ?? 'Team A'),
+                          selected: selectedTeam == 'A',
+                          onSelected: (_) =>
+                              setModalState(() => selectedTeam = 'A'),
                         ),
                         const SizedBox(width: 8),
                         ChoiceChip(
-                          label: const Text('Team B'),
-                          selected: team == 'B',
-                          onSelected: (v) => setModalState(() => team = 'B'),
+                          label: Text(_teamBName ?? 'Team B'),
+                          selected: selectedTeam == 'B',
+                          onSelected: (_) =>
+                              setModalState(() => selectedTeam = 'B'),
                         ),
                       ],
                     ),
                     const SizedBox(height: 12),
-                    _modalInput(_playerName, 'Player name'),
-                    _modalInput(_runs, 'Runs', keyboardType: TextInputType.number),
-                    _modalInput(_balls, 'Balls', keyboardType: TextInputType.number),
-                    _modalInput(_fours, 'Fours', keyboardType: TextInputType.number),
-                    _modalInput(_sixes, 'Sixes', keyboardType: TextInputType.number),
-                    _modalInput(_wickets, 'Wickets', keyboardType: TextInputType.number),
-                    _modalInput(_overs, 'Overs', keyboardType: TextInputType.number),
+                    _styledField(controller: playerNameCtrl, label: 'Player name'),
+                    _styledField(
+                      controller: runsCtrl,
+                      label: 'Runs',
+                      keyboardType: TextInputType.number,
+                    ),
+                    _styledField(
+                      controller: ballsCtrl,
+                      label: 'Balls',
+                      keyboardType: TextInputType.number,
+                    ),
+                    _styledField(
+                      controller: foursCtrl,
+                      label: 'Fours',
+                      keyboardType: TextInputType.number,
+                    ),
+                    _styledField(
+                      controller: sixesCtrl,
+                      label: 'Sixes',
+                      keyboardType: TextInputType.number,
+                    ),
+                    _styledField(
+                      controller: wicketsCtrl,
+                      label: 'Wickets',
+                      keyboardType: TextInputType.number,
+                    ),
+                    _styledField(
+                      controller: oversCtrl,
+                      label: 'Overs',
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                    ),
                     const SizedBox(height: 12),
                     SizedBox(
                       width: double.infinity,
@@ -289,72 +376,65 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
                             borderRadius: BorderRadius.circular(12),
                           ),
                         ),
-                        onPressed: () async {
-                          try {
-                            await _matchService.addPlayerStat(
-                              matchId: matchId!,
-                              teamId: team == 'A' ? (teamAName ?? '') : (teamBName ?? ''),
-                              playerName: _playerName.text.trim(),
-                              runs: int.tryParse(_runs.text) ?? 0,
-                              balls: int.tryParse(_balls.text) ?? 0,
-                              fours: int.tryParse(_fours.text) ?? 0,
-                              sixes: int.tryParse(_sixes.text) ?? 0,
-                              wickets: int.tryParse(_wickets.text) ?? 0,
-                              overs: double.tryParse(_overs.text) ?? 0.0,
-                            );
-                            if (mounted) Navigator.pop(ctx);
-                            if (mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('Player stats saved')),
-                              );
-                            }
-                          } catch (e) {
-                            if (mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('Failed: $e')),
-                              );
-                            }
-                          }
-                        },
+                        onPressed: submitting ? null : submit,
                         child: const Text('Save player stats'),
                       ),
                     ),
                   ],
                 ),
-              );
-            },
-          ),
+              ),
+            );
+          },
         );
       },
+    ).whenComplete(() {
+      playerNameCtrl.dispose();
+      runsCtrl.dispose();
+      ballsCtrl.dispose();
+      foursCtrl.dispose();
+      sixesCtrl.dispose();
+      wicketsCtrl.dispose();
+      oversCtrl.dispose();
+    });
+  }
+
+  InputDecoration _inputDecoration(String label, {IconData? prefixIcon}) {
+    return InputDecoration(
+      prefixIcon: prefixIcon != null
+          ? Icon(prefixIcon, color: AppColors.textSecondary)
+          : null,
+      labelText: label,
+      labelStyle: const TextStyle(color: AppColors.textSecondary),
+      filled: true,
+      fillColor: AppColors.backgroundCardAlt,
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: AppColors.backgroundCardAlt),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: AppColors.primaryBlue),
+      ),
     );
   }
 
-  Widget _modalInput(TextEditingController controller, String label, {TextInputType keyboardType = TextInputType.text}) {
+  Widget _styledField({
+    required TextEditingController controller,
+    required String label,
+    TextInputType keyboardType = TextInputType.text,
+  }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: TextField(
         controller: controller,
         keyboardType: keyboardType,
         style: const TextStyle(color: AppColors.textPrimary),
-        decoration: InputDecoration(
-          labelText: label,
-          labelStyle: const TextStyle(color: AppColors.textSecondary),
-          filled: true,
-          fillColor: AppColors.backgroundCardAlt,
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide(color: AppColors.backgroundCardAlt),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: AppColors.primaryBlue),
-          ),
-        ),
+        decoration: _inputDecoration(label),
       ),
     );
   }
 
-  Widget _input({
+  Widget _teamInput({
     required TextEditingController controller,
     required String label,
     required IconData icon,
@@ -363,35 +443,20 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
       padding: const EdgeInsets.only(bottom: 12),
       child: TextFormField(
         controller: controller,
-        validator: (v) => (v == null || v.isEmpty) ? 'Required' : null,
+        validator: (v) =>
+            (v == null || v.trim().isEmpty) ? 'Required' : null,
         style: const TextStyle(color: AppColors.textPrimary),
-        decoration: InputDecoration(
-          prefixIcon: Icon(icon, color: AppColors.textSecondary),
-          labelText: label,
-          labelStyle: const TextStyle(color: AppColors.textSecondary),
-          filled: true,
-          fillColor: AppColors.backgroundCardAlt,
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide(color: AppColors.backgroundCardAlt),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: AppColors.primaryBlue),
-          ),
-        ),
+        decoration: _inputDecoration(label, prefixIcon: icon),
       ),
     );
   }
 
   Widget _scoreCard({
     required String title,
-    required int score,
-    required int wickets,
-    required double overs,
-    required Function(int) onAddRun,
+    required _TeamScore team,
+    required ValueChanged<int> onAddRun,
     required VoidCallback onAddWicket,
-    required VoidCallback onAddOver,
+    required VoidCallback onAddBall,
   }) {
     return Container(
       width: double.infinity,
@@ -417,7 +482,7 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                '$score/$wickets',
+                '${team.runs}/${team.wickets}',
                 style: const TextStyle(
                   color: AppColors.textPrimary,
                   fontWeight: FontWeight.bold,
@@ -425,7 +490,7 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
                 ),
               ),
               Text(
-                '${overs.toStringAsFixed(1)} ov',
+                '${team.formattedOvers} ov',
                 style: const TextStyle(color: AppColors.textSecondary),
               ),
             ],
@@ -441,7 +506,7 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
               _pillButton('Four', () => onAddRun(4)),
               _pillButton('Six', () => onAddRun(6)),
               _pillButton('Wicket', onAddWicket, color: AppColors.accentRed),
-              _pillButton('+0.1 ov', onAddOver, color: AppColors.primaryBlue),
+              _pillButton('+1 ball', onAddBall, color: AppColors.primaryBlue),
             ],
           ),
         ],
@@ -449,26 +514,28 @@ class _CreateMatchScreenState extends State<CreateMatchScreen> {
     );
   }
 
-  Widget _pillButton(String label, VoidCallback onTap, {Color color = AppColors.backgroundCardAlt}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: color,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: AppColors.backgroundCardAlt),
-        ),
-        child: Text(
-          label,
-          style: const TextStyle(
-            color: AppColors.textPrimary,
-            fontWeight: FontWeight.w600,
+  Widget _pillButton(
+    String label,
+    VoidCallback onTap, {
+    Color color = AppColors.backgroundCardAlt,
+  }) {
+    return Material(
+      color: color,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Text(
+            label,
+            style: const TextStyle(
+              color: AppColors.textPrimary,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
       ),
     );
   }
 }
-
-
