@@ -1,308 +1,337 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'package:http/http.dart' as http;
 
-class ApiService {
-  // Update this to your backend URL based on your setup:
-  // For Android emulator, use: 'http://10.0.2.2:4000/api'
-  // For iOS simulator, use: 'http://localhost:4000/api'
-  // For physical Android device, use your computer's local IP: 'http://192.168.x.x:4000/api'
-  // 
-  // To find your computer's IP:
-  // Windows: Run 'ipconfig' in CMD and look for "IPv4 Address" under your active network adapter
-  // Mac/Linux: Run 'ifconfig' or 'ip addr' and look for your local network IP (usually 192.168.x.x)
-  // 
-  // IMPORTANT: Make sure your phone and computer are on the same WiFi network!
-  static const String baseUrl = 'https://ballista-4d2o.onrender.com/api'; // Render.com backend URL
-  // static const String baseUrl = 'http://10.0.2.2:4000/api'; // Android emulator (10.0.2.2 = localhost from emulator)
-  // static const String baseUrl = 'http://localhost:4000/api'; // iOS simulator or web
+class ApiException implements Exception {
+  final String message;
+  final int? statusCode;
+  final Uri? uri;
+  final bool isNetworkError;
+  final bool isTimeout;
 
-  /// Test backend connectivity
-  static Future<bool> testConnection() async {
+  const ApiException(
+    this.message, {
+    this.statusCode,
+    this.uri,
+    this.isNetworkError = false,
+    this.isTimeout = false,
+  });
+
+  @override
+  String toString() => message;
+}
+
+class ApiService {
+  static const String baseUrl = 'https://ballista-4d2o.onrender.com/api';
+  static const Duration _defaultTimeout = Duration(seconds: 20);
+  static const Duration _coldStartTimeout = Duration(seconds: 60);
+
+  /// Test backend connectivity (use explicitly on startup or diagnostics screen)
+  static Future<bool> testConnection({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final uri = Uri.parse('$baseUrl/health');
     try {
-      developer.log('🔵 [API] Testing connection to $baseUrl/health');
-      final response = await http
-          .get(Uri.parse('$baseUrl/health'))
-          .timeout(const Duration(seconds: 5));
-      developer.log('✅ [API] Connection test successful: ${response.statusCode}');
-      return response.statusCode == 200;
+      developer.log('🔵 [API] GET $uri');
+      final response = await http.get(uri).timeout(timeout);
+      developer.log('✅ [API] Health check status: ${response.statusCode}');
+      return response.statusCode >= 200 && response.statusCode < 300;
     } catch (e) {
-      developer.log('❌ [API] Connection test failed: $e');
+      developer.log('❌ [API] Health check failed: $e');
       return false;
     }
   }
 
-  static Future<Map<String, String>> _getHeaders({String? token}) async {
-    final headers = <String, String>{
+  static Map<String, String> _buildHeaders({String? token}) {
+    return <String, String>{
       'Content-Type': 'application/json',
+      if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
     };
-    if (token != null) {
-      headers['Authorization'] = 'Bearer $token';
-    }
-    return headers;
   }
 
-  static Future<Map<String, dynamic>> _handleResponse(http.Response response) async {
+  static Future> _sendRequest({
+    required String method,
+    required Uri uri,
+    String? token,
+    Object? body,
+    Duration timeout = _defaultTimeout,
+  }) async {
+    final headers = _buildHeaders(token: token);
+    final encodedBody = body == null ? null : json.encode(body);
+
+    developer.log('🔵 [API] $method $uri');
+
     try {
-      final body = json.decode(response.body);
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        return body;
-      } else {
-        final errorMsg = body['message'] ?? body['error'] ?? 'Request failed';
-        developer.log('❌ [API] HTTP Error ${response.statusCode}: $errorMsg');
-        throw Exception(errorMsg);
+      late final http.Response response;
+
+      switch (method) {
+        case 'GET':
+          response = await http.get(uri, headers: headers).timeout(timeout);
+          break;
+        case 'POST':
+          response = await http
+              .post(uri, headers: headers, body: encodedBody)
+              .timeout(timeout);
+          break;
+        case 'PUT':
+          response = await http
+              .put(uri, headers: headers, body: encodedBody)
+              .timeout(timeout);
+          break;
+        case 'DELETE':
+          response =
+              await http.delete(uri, headers: headers).timeout(timeout);
+          break;
+        default:
+          throw ApiException('Unsupported HTTP method: $method', uri: uri);
       }
-    } catch (e) {
-      if (e is Exception) rethrow;
-      developer.log('❌ [API] Failed to parse response: ${response.body}');
-      throw Exception('Failed to parse server response');
+
+      developer.log('🔵 [API] Response ${response.statusCode} from $uri');
+      return _parseResponse(response, uri);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException catch (e, stackTrace) {
+      developer.log(
+        '❌ [API] Timeout ($method $uri): $e',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      throw ApiException(
+        'Request timed out. The server may be waking up from cold start—please try again.',
+        uri: uri,
+        isTimeout: true,
+      );
+    } on http.ClientException catch (e, stackTrace) {
+      developer.log(
+        '❌ [API] ClientException ($method $uri): ${e.message}',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      throw ApiException(
+        'Network error: ${e.message}. Check your internet connection.',
+        uri: uri,
+        isNetworkError: true,
+      );
+    } on FormatException catch (e, stackTrace) {
+      developer.log(
+        '❌ [API] FormatException ($method $uri): $e',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      throw ApiException(
+        'Invalid request or response encoding.',
+        uri: uri,
+      );
+    } catch (e, stackTrace) {
+      developer.log(
+        '❌ [API] Unexpected error ($method $uri): $e',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      throw ApiException(
+        'Unexpected error occurred while contacting the server.',
+        uri: uri,
+      );
     }
+  }
+
+  static Map<String, dynamic> _parseResponse(http.Response response, Uri uri) {
+    final isSuccess = response.statusCode >= 200 && response.statusCode < 300;
+
+    if (response.body.trim().isEmpty) {
+      if (isSuccess) {
+        return <String, dynamic>{'success': true};
+      }
+      throw ApiException(
+        'Server returned an empty error response (HTTP ${response.statusCode}).',
+        statusCode: response.statusCode,
+        uri: uri,
+      );
+    }
+
+    final dynamic decoded;
+    try {
+      decoded = json.decode(response.body);
+    } on FormatException {
+      developer.log('❌ [API] Non-JSON response body: ${response.body}');
+      throw ApiException(
+        isSuccess
+            ? 'Failed to parse server response.'
+            : 'Request failed (HTTP ${response.statusCode}).',
+        statusCode: response.statusCode,
+        uri: uri,
+      );
+    }
+
+    if (decoded is! Map<String, dynamic>) {
+      if (isSuccess) {
+        return <String, dynamic>{'data': decoded};
+      }
+      throw ApiException(
+        'Request failed with unexpected payload (HTTP ${response.statusCode}).',
+        statusCode: response.statusCode,
+        uri: uri,
+      );
+    }
+
+    if (!isSuccess) {
+      final errorMsg = (decoded['message'] ??
+              decoded['error'] ??
+              'Request failed (HTTP ${response.statusCode})')
+          .toString();
+      developer.log('❌ [API] HTTP ${response.statusCode}: $errorMsg');
+      throw ApiException(
+        errorMsg,
+        statusCode: response.statusCode,
+        uri: uri,
+      );
+    }
+
+    return decoded;
   }
 
   // Auth endpoints
-  static Future<Map<String, dynamic>> signup({
+  static Future> signup({
     required String email,
     required String password,
     required String role,
     String? fullName,
     String? phone,
-  }) async {
-    try {
-      developer.log('🔵 [API] POST $baseUrl/auth/signup');
-      developer.log('🔵 [API] Body: email=$email, role=$role');
-      
-      final uri = Uri.parse('$baseUrl/auth/signup'); // Should be: https://ballista-4d2o.onrender.com/api/auth/signup
-      developer.log('🔵 [API] Full URL: $uri');
-      
-      final requestBody = json.encode({
+  }) {
+    return _sendRequest(
+      method: 'POST',
+      uri: Uri.parse('$baseUrl/auth/signup'),
+      timeout: _coldStartTimeout,
+      body: {
         'email': email,
         'password': password,
         'role': role,
-        'fullName': fullName,
-        'phone': phone,
-      });
-      
-      // Test connection first (with longer timeout for Render.com cold start)
-      developer.log('🔵 [API] Testing connection before signup...');
-      final healthUrl = '${baseUrl.replaceAll('/api', '')}/api/health';
-      developer.log('🔵 [API] Testing URL: $healthUrl');
-      try {
-        final testResponse = await http
-            .get(Uri.parse(healthUrl))
-            .timeout(const Duration(seconds: 60)); // Longer timeout for Render.com cold start
-        developer.log('✅ [API] Connection test successful: ${testResponse.statusCode}');
-      } catch (e, stackTrace) {
-        developer.log('⚠️ [API] Connection test failed (will still try signup): $e');
-        // Don't throw error - continue with signup attempt (cold start might just be slow)
-      }
-
-      developer.log('🔵 [API] Sending signup request...');
-      final response = await http.post(
-        uri,
-        headers: await _getHeaders(),
-        body: requestBody,
-      ).timeout(
-        const Duration(seconds: 60), // Longer timeout for Render.com cold start (30-60 seconds)
-        onTimeout: () {
-          developer.log('❌ [API] Signup request timed out after 60 seconds');
-          throw http.ClientException('Request timed out. Backend server may be starting up (takes 30-60 seconds). Please try again.');
-        },
-      );
-      
-      developer.log('🔵 [API] Response status: ${response.statusCode}');
-      developer.log('🔵 [API] Response body: ${response.body}');
-      
-      return await _handleResponse(response);
-    } on http.ClientException catch (e) {
-      developer.log('❌ [API] Network error during signup: $e');
-      developer.log('❌ [API] Error message: ${e.message}');
-      developer.log('❌ [API] Error URI: ${e.uri}');
-      throw Exception('Network error: ${e.message}. Cannot connect to backend server. Please check your internet connection.');
-    } on FormatException catch (e) {
-      developer.log('❌ [API] Format error during signup: $e');
-      throw Exception('Invalid server response format');
-    } catch (e, stackTrace) {
-      developer.log('❌ [API] Signup request failed: $e', error: e, stackTrace: stackTrace);
-      if (e.toString().contains('TimeoutException') || e.toString().contains('timed out')) {
-        throw Exception('Request timed out. Check your internet connection and ensure backend is running.');
-      }
-      rethrow;
-    }
+        if (fullName != null) 'fullName': fullName,
+        if (phone != null) 'phone': phone,
+      },
+    );
   }
 
-  static Future<Map<String, dynamic>> login({
+  static Future> login({
     required String email,
     required String password,
-  }) async {
-    try {
-      developer.log('🔵 [API] POST $baseUrl/auth/login');
-      developer.log('🔵 [API] Body: email=$email');
-      
-      // Test connection first (with longer timeout for Render.com cold start)
-      developer.log('🔵 [API] Testing connection before login...');
-      final healthUrl = '${baseUrl.replaceAll('/api', '')}/api/health';
-      developer.log('🔵 [API] Testing URL: $healthUrl');
-      try {
-        final testResponse = await http
-            .get(Uri.parse(healthUrl))
-            .timeout(const Duration(seconds: 60)); // Longer timeout for Render.com cold start
-        developer.log('✅ [API] Connection test successful: ${testResponse.statusCode}');
-      } catch (e, stackTrace) {
-        developer.log('⚠️ [API] Connection test failed (will still try login): $e');
-        // Don't throw error - continue with login attempt (cold start might just be slow)
-      }
-      
-      final uri = Uri.parse('$baseUrl/auth/login');
-      developer.log('🔵 [API] Full URL: $uri');
-      
-      developer.log('🔵 [API] Sending login request...');
-      final response = await http.post(
-        uri,
-        headers: await _getHeaders(),
-        body: json.encode({
-          'email': email,
-          'password': password,
-        }),
-      ).timeout(
-        const Duration(seconds: 60), // Longer timeout for Render.com cold start (30-60 seconds)
-        onTimeout: () {
-          developer.log('❌ [API] Login request timed out after 60 seconds');
-          throw http.ClientException('Request timed out. Backend server may be starting up (takes 30-60 seconds). Please try again.');
-        },
-      );
-      
-      developer.log('🔵 [API] Response status: ${response.statusCode}');
-      developer.log('🔵 [API] Response body: ${response.body}');
-      
-      return await _handleResponse(response);
-    } on http.ClientException catch (e) {
-      developer.log('❌ [API] Network error during login: $e');
-      developer.log('❌ [API] Error message: ${e.message}');
-      developer.log('❌ [API] Error URI: ${e.uri}');
-      throw Exception('Network error: ${e.message}. Cannot connect to backend server. Please check your internet connection.');
-    } on FormatException catch (e) {
-      developer.log('❌ [API] Format error during login: $e');
-      throw Exception('Invalid server response format');
-    } catch (e, stackTrace) {
-      developer.log('❌ [API] Login request failed: $e', error: e, stackTrace: stackTrace);
-      if (e.toString().contains('TimeoutException') || e.toString().contains('timed out')) {
-        throw Exception('Request timed out. Check your internet connection and ensure backend is running.');
-      }
-      rethrow;
-    }
-  }
-
-  static Future<Map<String, dynamic>> getProfile(String token) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/auth/profile'),
-      headers: await _getHeaders(token: token),
+  }) {
+    return _sendRequest(
+      method: 'POST',
+      uri: Uri.parse('$baseUrl/auth/login'),
+      timeout: _coldStartTimeout,
+      body: {
+        'email': email,
+        'password': password,
+      },
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> updateProfile({
+  static Future> getProfile(String token) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/auth/profile'),
+      token: token,
+    );
+  }
+
+  static Future> updateProfile({
     required String token,
     String? fullName,
     String? phone,
     String? email,
     String? profilePictureUrl,
     String? teamName,
-  }) async {
-    final body = <String, dynamic>{};
-    // Include all provided fields - backend handles empty strings appropriately
-    if (fullName != null) body['fullName'] = fullName;
-    if (phone != null) body['phone'] = phone;
-    if (email != null) body['email'] = email;
-    if (profilePictureUrl != null) body['profilePictureUrl'] = profilePictureUrl;
-    if (teamName != null) body['teamName'] = teamName;
-    
-    developer.log('🔵 [API] PUT $baseUrl/auth/profile');
-    developer.log('🔵 [API] Body: ${json.encode(body)}');
-    
-    final response = await http.put(
-      Uri.parse('$baseUrl/auth/profile'),
-      headers: await _getHeaders(token: token),
-      body: json.encode(body),
+  }) {
+    final body = <String, dynamic>{
+      if (fullName != null) 'fullName': fullName,
+      if (phone != null) 'phone': phone,
+      if (email != null) 'email': email,
+      if (profilePictureUrl != null) 'profilePictureUrl': profilePictureUrl,
+      if (teamName != null) 'teamName': teamName,
+    };
+
+    return _sendRequest(
+      method: 'PUT',
+      uri: Uri.parse('$baseUrl/auth/profile'),
+      token: token,
+      body: body,
     );
-    
-    developer.log('🔵 [API] Response status: ${response.statusCode}');
-    developer.log('🔵 [API] Response body: ${response.body}');
-    
-    return await _handleResponse(response);
   }
 
   // Location endpoints
-  static Future<Map<String, dynamic>> listLocations(String token) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/locations'),
-      headers: await _getHeaders(token: token),
+  static Future> listLocations(String token) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/locations'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> createOrGetLocation({
+  static Future> createOrGetLocation({
     required String token,
     required String name,
     String? address,
     String? city,
     String? state,
     String? country,
-  }) async {
-    final response = await http.post(
-      Uri.parse('$baseUrl/locations'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
+  }) {
+    return _sendRequest(
+      method: 'POST',
+      uri: Uri.parse('$baseUrl/locations'),
+      token: token,
+      body: {
         'name': name,
         if (address != null) 'address': address,
         if (city != null) 'city': city,
         if (state != null) 'state': state,
         if (country != null) 'country': country,
-      }),
+      },
     );
-    return await _handleResponse(response);
   }
 
   // Player endpoints
-  static Future<Map<String, dynamic>> listPlayers(String token) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/players'),
-      headers: await _getHeaders(token: token),
+  static Future> listPlayers(String token) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/players'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> getPlayerStats({
+  static Future> getPlayerStats({
     required String token,
     required String playerId,
-  }) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/players/$playerId/stats'),
-      headers: await _getHeaders(token: token),
+  }) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/players/$playerId/stats'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> updatePlayerProfile({
+  static Future> updatePlayerProfile({
     required String token,
     required String playerId,
     String? fullName,
     String? phone,
     String? email,
-  }) async {
-    final response = await http.put(
-      Uri.parse('$baseUrl/players/$playerId/profile'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
+  }) {
+    return _sendRequest(
+      method: 'PUT',
+      uri: Uri.parse('$baseUrl/players/$playerId/profile'),
+      token: token,
+      body: {
         if (fullName != null) 'fullName': fullName,
         if (phone != null) 'phone': phone,
         if (email != null) 'email': email,
-      }),
+      },
     );
-    return await _handleResponse(response);
   }
 
   // Umpire endpoints
-  static Future<Map<String, dynamic>> createMatch({
+  static Future> createMatch({
     required String token,
     required String teamAName,
     required String teamBName,
@@ -310,42 +339,42 @@ class ApiService {
     String? locationName,
     int overs = 20,
     String? date,
-  }) async {
-    final response = await http.post(
-      Uri.parse('$baseUrl/umpire/matches'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
+  }) {
+    return _sendRequest(
+      method: 'POST',
+      uri: Uri.parse('$baseUrl/umpire/matches'),
+      token: token,
+      body: {
         'teamAName': teamAName,
         'teamBName': teamBName,
         if (locationId != null) 'locationId': locationId,
         if (locationName != null) 'locationName': locationName,
         'overs': overs,
         if (date != null) 'date': date,
-      }),
+      },
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> listUmpireMatches(String token) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/umpire/matches'),
-      headers: await _getHeaders(token: token),
+  static Future> listUmpireMatches(String token) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/umpire/matches'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> getMatchDetails({
+  static Future> getMatchDetails({
     required String token,
     required String matchId,
-  }) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/umpire/matches/$matchId'),
-      headers: await _getHeaders(token: token),
+  }) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/umpire/matches/$matchId'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> updateMatchScore({
+  static Future> updateMatchScore({
     required String token,
     required String matchId,
     int? teamAScore,
@@ -355,11 +384,12 @@ class ApiService {
     int? teamBWkts,
     double? teamBOvers,
     int? target,
-  }) async {
-    final response = await http.put(
-      Uri.parse('$baseUrl/umpire/matches/$matchId/score'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
+  }) {
+    return _sendRequest(
+      method: 'PUT',
+      uri: Uri.parse('$baseUrl/umpire/matches/$matchId/score'),
+      token: token,
+      body: {
         if (teamAScore != null) 'teamAScore': teamAScore,
         if (teamAWkts != null) 'teamAWkts': teamAWkts,
         if (teamAOvers != null) 'teamAOvers': teamAOvers,
@@ -367,58 +397,55 @@ class ApiService {
         if (teamBWkts != null) 'teamBWkts': teamBWkts,
         if (teamBOvers != null) 'teamBOvers': teamBOvers,
         if (target != null) 'target': target,
-      }),
+      },
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> updateMatchStatus({
+  static Future> updateMatchStatus({
     required String token,
     required String matchId,
     required String status,
-  }) async {
-    final response = await http.put(
-      Uri.parse('$baseUrl/umpire/matches/$matchId/status'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
-        'status': status,
-      }),
+  }) {
+    return _sendRequest(
+      method: 'PUT',
+      uri: Uri.parse('$baseUrl/umpire/matches/$matchId/status'),
+      token: token,
+      body: {'status': status},
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> addPlayerToMatch({
+  static Future> addPlayerToMatch({
     required String token,
     required String matchId,
     String? playerId,
     required String teamId,
     String? playerName,
-  }) async {
-    final response = await http.post(
-      Uri.parse('$baseUrl/umpire/matches/$matchId/players'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
+  }) {
+    return _sendRequest(
+      method: 'POST',
+      uri: Uri.parse('$baseUrl/umpire/matches/$matchId/players'),
+      token: token,
+      body: {
         if (playerId != null) 'playerId': playerId,
         'teamId': teamId,
         if (playerName != null) 'playerName': playerName,
-      }),
+      },
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> deletePlayerFromMatch({
+  static Future> deletePlayerFromMatch({
     required String token,
     required String matchId,
     required String playerStatId,
-  }) async {
-    final response = await http.delete(
-      Uri.parse('$baseUrl/umpire/matches/$matchId/players/$playerStatId'),
-      headers: await _getHeaders(token: token),
+  }) {
+    return _sendRequest(
+      method: 'DELETE',
+      uri: Uri.parse('$baseUrl/umpire/matches/$matchId/players/$playerStatId'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> updatePlayerStats({
+  static Future> updatePlayerStats({
     required String token,
     required String matchId,
     required String playerStatId,
@@ -428,48 +455,47 @@ class ApiService {
     int? sixes,
     int? wickets,
     double? overs,
-  }) async {
-    final response = await http.put(
-      Uri.parse('$baseUrl/umpire/matches/$matchId/player-stats/$playerStatId'),
-      headers: await _getHeaders(token: token),
-      body: json.encode({
+  }) {
+    return _sendRequest(
+      method: 'PUT',
+      uri: Uri.parse('$baseUrl/umpire/matches/$matchId/player-stats/$playerStatId'),
+      token: token,
+      body: {
         if (runs != null) 'runs': runs,
         if (balls != null) 'balls': balls,
         if (fours != null) 'fours': fours,
         if (sixes != null) 'sixes': sixes,
         if (wickets != null) 'wickets': wickets,
         if (overs != null) 'overs': overs,
-      }),
+      },
     );
-    return await _handleResponse(response);
   }
 
   // User endpoints
-  static Future<Map<String, dynamic>> listMatches({
+  static Future> listMatches({
     required String token,
     String? status,
     int limit = 50,
-  }) async {
+  }) {
     final uri = Uri.parse('$baseUrl/user/matches').replace(queryParameters: {
       if (status != null) 'status': status,
       'limit': limit.toString(),
     });
-    final response = await http.get(
-      uri,
-      headers: await _getHeaders(token: token),
+    return _sendRequest(
+      method: 'GET',
+      uri: uri,
+      token: token,
     );
-    return await _handleResponse(response);
   }
 
-  static Future<Map<String, dynamic>> getMatchScoreboard({
+  static Future> getMatchScoreboard({
     required String token,
     required String matchId,
-  }) async {
-    final response = await http.get(
-      Uri.parse('$baseUrl/user/matches/$matchId/scoreboard'),
-      headers: await _getHeaders(token: token),
+  }) {
+    return _sendRequest(
+      method: 'GET',
+      uri: Uri.parse('$baseUrl/user/matches/$matchId/scoreboard'),
+      token: token,
     );
-    return await _handleResponse(response);
   }
 }
-
